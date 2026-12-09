@@ -16,6 +16,7 @@ import { Json } from "../_shared/db_types.ts";
 import { markdownToWhatsApp } from "../_shared/markdown.ts";
 import { buildOutgoingButtonsMessage } from "../_shared/whatsapp-interactive-buttons.ts";
 import { buildOutgoingCarouselMessage } from "../_shared/whatsapp-interactive-carousel.ts";
+import { buildOutgoingInteractiveMessage } from "../_shared/whatsapp-interactive-outgoing.ts";
 
 const API_VERSION = "v24.0";
 const DEFAULT_ACCESS_TOKEN = Deno.env.get("META_SYSTEM_USER_ACCESS_TOKEN") ||
@@ -142,6 +143,16 @@ function formatSize(bytes: number): string {
  */
 function isExternalUri(uri: string): boolean {
   return uri.startsWith("http://") || uri.startsWith("https://");
+}
+
+/** Meta-shaped status error for pre-API dispatch failures (webhook consumers). */
+function dispatcherStatusError(message: string): Json {
+  return {
+    code: 0,
+    title: message,
+    message,
+    error_data: { details: message },
+  };
 }
 
 async function uploadMediaItem({
@@ -417,6 +428,12 @@ function outgoingMessageToEndpointMessage({
         ...buildOutgoingCarouselMessage(content.data),
       };
     }
+    case "interactive": {
+      return {
+        ...baseMessage,
+        ...buildOutgoingInteractiveMessage(content.data),
+      };
+    }
     default: {
       throw new Error(
         `Cannot convert outgoing message of type ${content.type} and kind ${content.kind}`,
@@ -561,7 +578,7 @@ Deno.serve(async (req) => {
         RETRYABLE_META_CODES.has(metaCode);
       const errorDetail: Json = isWhatsAppError
         ? error.cause as Json
-        : errorMessage;
+        : dispatcherStatusError(errorMessage);
 
       if (isRetryable) {
         // Transient: record the error for user visibility but keep retryable (no "failed" key).

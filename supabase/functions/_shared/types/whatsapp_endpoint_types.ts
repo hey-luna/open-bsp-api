@@ -171,6 +171,17 @@ export type OutgoingCarousel = {
   };
 };
 
+/** Meta `interactive` object for outgoing `content.kind: "interactive"`. */
+export type OutgoingInteractiveObject =
+  | OutgoingFlow["interactive"]
+  | OutgoingReplyButtons["interactive"]
+  | OutgoingCtaUrl["interactive"];
+
+export type OutgoingInteractive = {
+  type: "interactive";
+  interactive: OutgoingInteractiveObject;
+};
+
 //===================================
 // Endpoint message, as sent to the WhatsApp endpoint
 //===================================
@@ -201,6 +212,7 @@ export type EndpointMessage =
     | OutgoingReplyButtons
     | OutgoingCtaUrl
     | OutgoingCarousel
+    | OutgoingInteractive
   );
 
 export type EndpointMessageResponse = {
