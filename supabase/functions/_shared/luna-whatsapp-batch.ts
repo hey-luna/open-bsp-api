@@ -1033,6 +1033,18 @@ async function messageToLunaRecent(
     };
   }
 
+  if (content.type === "data" && content.kind === "interactive") {
+    const interactive = content.data;
+    if (interactive.type === "flow") {
+      const body = interactive.body?.text?.trim() ?? "";
+      const cta = interactive.action.parameters.flow_cta?.trim() ?? "";
+      const suffix = cta ? `[Flow: ${cta}]` : "";
+      const text = body && suffix ? `${body}\n${suffix}` : body || suffix;
+      if (!text) return null;
+      return { ...base, kind: "text", text };
+    }
+  }
+
   if (content.type === "data" && content.kind === "contacts") {
     const contacts = lunaContactsFromContentData(content.data);
     if (contacts.length === 0) return null;

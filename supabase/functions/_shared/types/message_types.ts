@@ -11,6 +11,7 @@ import type {
 } from "./whatsapp_webhook_message_types.ts";
 import type { Template } from "./whatsapp_template_types.ts";
 import type { InstagramReferral } from "./instagram_webhook_payload_types.ts";
+import type { OutgoingInteractiveObject } from "./whatsapp_endpoint_types.ts";
 
 //===================================
 // Agent Protocol Types
@@ -258,6 +259,11 @@ export type CarouselMessageData = {
 
 type CarouselPart = DataPart<"carousel", CarouselMessageData>;
 
+type InteractiveOutgoingPart = DataPart<
+  "interactive",
+  OutgoingInteractiveObject
+>;
+
 type FlowReplyPart = DataPart<"flow-reply", NfmReplyData>;
 
 type TemplatePart = DataPart<"template", Template>;
@@ -368,4 +374,5 @@ export type OutgoingMessage =
     | FlowPart
     | ButtonsPart
     | CarouselPart
+    | InteractiveOutgoingPart
   );
