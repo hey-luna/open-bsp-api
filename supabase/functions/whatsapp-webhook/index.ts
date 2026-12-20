@@ -1278,6 +1278,11 @@ async function processMessage(request: Request): Promise<Response> {
     log.info(`Persisted ${label}`, { count: rows.length });
   };
 
+  // Each row takes a per-external_id advisory lock (a_lock_external_id), so a
+  // consistent order keeps concurrent webhooks from deadlocking.
+  statuses.sort((a, b) =>
+    (a.external_id ?? "").localeCompare(b.external_id ?? "")
+  );
   await upsertBatch("statuses", statuses);
   await upsertBatch("messages", patchedMessages);
 

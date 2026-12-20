@@ -209,6 +209,61 @@ begin
 end;
 $$;
 
+-- BEFORE INSERT and BEFORE UPDATE OF external_id: serializes every writer of
+-- the same external_id. Paired with absorb_external_id_duplicate so a webhook
+-- upsert can never insert a duplicate between the absorb and the dispatcher's
+-- external_id write. BEFORE row triggers run ahead of the ON CONFLICT check,
+-- so a webhook that waits here then conflicts with the committed real row and
+-- updates it instead of inserting a duplicate.
+create function public.lock_message_external_id() returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  perform pg_advisory_xact_lock(
+    hashtext('messages.external_id'),
+    hashtext(new.external_id)
+  );
+
+  return new;
+end;
+$$;
+
+-- BEFORE UPDATE OF external_id: a webhook for the same external_id can land
+-- before the dispatcher stamps the id it got from the provider, inserting its
+-- own row (a status-only placeholder with content {}, or an echo of our send).
+-- This row holds the authoritative content and agent metadata, so fold the
+-- duplicate's status into it and delete the duplicate: the unique constraint
+-- holds and no status is lost. Must run after the external_id lock and before
+-- set_status (triggers fire in name order).
+-- The delete is not pushed to realtime clients (notify triggers fire on
+-- insert/update only), so a UI that rendered the duplicate keeps it until a
+-- refresh.
+create function public.absorb_external_id_duplicate() returns trigger
+language plpgsql
+set search_path = ''
+as $$
+declare
+  duplicate_status jsonb;
+begin
+  delete from public.messages
+  where external_id = new.external_id
+    and organization_id = new.organization_id
+    and id <> new.id
+  returning status into duplicate_status;
+
+  if duplicate_status is not null then
+    new.status := public.merge_update_jsonb(
+      duplicate_status,
+      '{}'::text[],
+      new.status
+    );
+  end if;
+
+  return new;
+end;
+$$;
+
 -- BEFORE trigger: creates contact on ADD, unlinks on REMOVE.
 -- Must stay BEFORE to modify new.contact_id.
 create function public.manage_contact_on_address_sync() returns trigger
