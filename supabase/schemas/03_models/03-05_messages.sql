@@ -101,6 +101,24 @@ create index messages_org_contact_service_timestamp_idx
 on public.messages
 using btree (organization_id, contact_address, service, timestamp desc);
 
+-- a_/b_ prefixes order these ahead of the other BEFORE triggers (name order).
+create trigger a_lock_external_id
+before insert or update of external_id
+on public.messages
+for each row
+when (new.external_id is not null)
+execute function public.lock_message_external_id();
+
+create trigger b_absorb_external_id_duplicate
+before update of external_id
+on public.messages
+for each row
+when (
+  new.external_id is not null
+  and new.external_id is distinct from old.external_id
+)
+execute function public.absorb_external_id_duplicate();
+
 create trigger handle_new_message
 before insert
 on public.messages
