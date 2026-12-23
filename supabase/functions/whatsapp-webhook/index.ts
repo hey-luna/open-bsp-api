@@ -1,6 +1,10 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import * as log from "../_shared/logger.ts";
 import {
+  MEDIA_LIMIT,
+  shouldSkipMediaDownload,
+} from "../_shared/luna-media-limit.ts";
+import {
   type ContactAddressInsert,
   createUnsecureClient,
   type Database,
@@ -23,10 +27,6 @@ import {
   uploadToStorage,
 } from "../_shared/media.ts";
 import { whatsappToMarkdown } from "../_shared/markdown.ts";
-import {
-  MEDIA_LIMIT,
-  shouldSkipMediaDownload,
-} from "../_shared/luna-media-limit.ts";
 
 const API_VERSION = "v24.0";
 const VERIFY_TOKEN = Deno.env.get("WHATSAPP_VERIFY_TOKEN");

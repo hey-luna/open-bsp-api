@@ -4,8 +4,8 @@ import type { Database, MessageInsert, MessageRow } from "./supabase.ts";
 
 /**
  * Most photos, videos and documents Luna gets from one contact in any
- * `MEDIA_LIMIT_WINDOW_MS`. WhatsApp does not say which photos were sent as one
- * album, so the window stands in for it. Hundreds of files at once are too
+ * `MEDIA_LIMIT_WINDOW_MS`. WhatsApp does not say which photos were sent
+ * together, so the window stands in for it. Hundreds of files at once are too
  * much for one batch, and hold up everything else the contact writes.
  */
 export const MEDIA_LIMIT = 20;
@@ -97,8 +97,8 @@ export async function shouldSkipMediaDownload(
 export function mediaLimitNoticeText(hebrew: boolean): string {
   const minutes = MEDIA_LIMIT_WINDOW_MS / 60_000;
   return hebrew
-    ? `אני לא יכולה לטפל באלבומים גדולים 📸 אפשר לשלוח לי עד ${MEDIA_LIMIT} תמונות או קבצים בכל פעם. קיבלתי את ${MEDIA_LIMIT} הראשונים, ואת השאר לא קיבלתי. אם חסר משהו חשוב, אפשר לשלוח אותו שוב בעוד ${minutes} דקות.`
-    : `I can't handle large albums 📸 You can send me up to ${MEDIA_LIMIT} photos or files at a time. I got the first ${MEDIA_LIMIT} and didn't get the rest. If something important is missing, send it again in ${minutes} minutes.`;
+    ? `אני יכולה לקבל עד ${MEDIA_LIMIT} תמונות או קבצים בכל פעם 📸 קיבלתי את ${MEDIA_LIMIT} הראשונים, והשאר לא הגיעו אליי. כמות גדולה יותר לא נתמכת כרגע. אם חסר משהו חשוב, אפשר לשלוח אותו שוב בעוד ${minutes} דקות.`
+    : `I can receive up to ${MEDIA_LIMIT} photos or files at a time 📸 I got the first ${MEDIA_LIMIT}, and the rest didn't reach me. Larger amounts aren't supported right now. If something important is missing, send it again in ${minutes} minutes.`;
 }
 
 /** Same id for every worker that handles the same contact and time slot. */
