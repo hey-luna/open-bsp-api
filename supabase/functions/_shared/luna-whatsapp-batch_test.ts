@@ -2,7 +2,9 @@ import { assertEquals } from "jsr:@std/assert@1";
 import {
   batchPartKindFromMime,
   exceedsLunaMediaByteCap,
+  flushDueLunaWhatsAppBatches,
   FORWARDED_DEBOUNCE_SECONDS,
+  ID_FILTER_CHUNK_SIZE,
   LUNA_MEDIA_SIGNED_URL_PLACEHOLDER,
   lunaBatchMediaRefEnabled,
   lunaBatchPartFileKind,
@@ -14,6 +16,7 @@ import {
   planSiblingOpenBatchUpdates,
   replyToOpenbspIdFromMap,
   resolveAbsorbMessageIds,
+  selectInChunks,
   shouldEnqueueLunaWhatsAppBatch,
   shouldInlineLunaMediaBytes,
   SIBLING_CREATED_WITHIN_MS,
@@ -593,4 +596,191 @@ Deno.test("unsupported oversized media placeholder keeps caption", () => {
     unsupportedOversizedMediaPlaceholderText("  look at this  "),
     "[unsupported: exceeded size more than 5MB] look at this",
   );
+});
+
+Deno.test("selectInChunks keeps id filters short and returns every row", async () => {
+  const ids = Array.from({ length: 522 }, (_, i) => `id-${i}`);
+  const sizes: number[] = [];
+  const rows = await selectInChunks(ids, (chunk) => {
+    sizes.push(chunk.length);
+    return Promise.resolve({ data: chunk });
+  });
+  assertEquals(rows, ids);
+  assertEquals(Math.max(...sizes), ID_FILTER_CHUNK_SIZE);
+  assertEquals(sizes.length, 6);
+});
+
+type FakeRow = Record<string, unknown> & { id: string };
+
+/** Minimal in-memory PostgREST stand-in for the flush sweep. */
+function fakeClient(
+  tables: Record<string, FakeRow[]>,
+  opts: { failOnMessageId?: string } = {},
+) {
+  let clock = 0;
+  const from = (table: string) => {
+    const filters: Array<(row: FakeRow) => boolean> = [];
+    let patch: Record<string, unknown> | null = null;
+    let inserted: FakeRow | null = null;
+    let max = Infinity;
+    let single = false;
+    const run = () => {
+      if (inserted) {
+        tables[table].push(inserted);
+        return { data: null, error: null };
+      }
+      const rows = tables[table].filter((r) => filters.every((f) => f(r)));
+      if (patch) {
+        for (const r of rows) {
+          Object.assign(r, patch, { updated_at: `t${++clock}` });
+        }
+      }
+      const data = rows.slice(0, max).map((r) => ({ ...r }));
+      return { data: single ? data[0] ?? null : data, error: null };
+    };
+    const add = (f: (row: FakeRow) => boolean) => {
+      filters.push(f);
+      return query;
+    };
+    const query = {
+      select: () => query,
+      update: (p: Record<string, unknown>) => {
+        patch = p;
+        return query;
+      },
+      insert: (row: Record<string, unknown>) => {
+        inserted = {
+          id: crypto.randomUUID(),
+          status: "open",
+          attempt_count: 0,
+          luna_response: null,
+          updated_at: `t${++clock}`,
+          ...row,
+        };
+        return query;
+      },
+      eq: (k: string, v: unknown) => add((r) => r[k] === v),
+      neq: (k: string, v: unknown) => add((r) => r[k] !== v),
+      lt: (k: string, v: string) => add((r) => String(r[k]) < v),
+      lte: (k: string, v: string) => add((r) => String(r[k]) <= v),
+      gt: (k: string, v: string) => add((r) => String(r[k]) > v),
+      gte: (k: string, v: string) => add((r) => String(r[k]) >= v),
+      in: (k: string, v: unknown[]) => {
+        if (v.length > ID_FILTER_CHUNK_SIZE) throw new Error("URL too long");
+        if (v.includes(opts.failOnMessageId)) throw new Error("poison batch");
+        return add((r) => v.includes(r[k]));
+      },
+      or: () => query,
+      order: () => query,
+      limit: (n: number) => {
+        max = n;
+        return query;
+      },
+      single: () => {
+        single = true;
+        return query;
+      },
+      maybeSingle: () => {
+        single = true;
+        return query;
+      },
+      throwOnError: () => query,
+      then: (resolve: (v: unknown) => unknown) =>
+        Promise.resolve(run()).then(resolve),
+    };
+    return query;
+  };
+  return { from } as never;
+}
+
+function batchRow(id: string, contact: string, over = {}): FakeRow {
+  return {
+    id,
+    organization_id: "org",
+    contact_address: contact,
+    service: "whatsapp",
+    status: "open",
+    flush_at: "2026-01-01T00:00:00.000Z",
+    updated_at: "2026-01-01T00:00:00.000Z",
+    attempt_count: 0,
+    luna_response: null,
+    message_ids: [],
+    ...over,
+  };
+}
+
+async function withLunaServer(
+  run: (posted: string[][]) => Promise<void>,
+): Promise<void> {
+  const posted: string[][] = [];
+  const realFetch = globalThis.fetch;
+  Deno.env.set("LUNA_WHATSAPP_BATCH_URL", "https://luna.test/batch");
+  Deno.env.set("LUNA_WEBHOOK_SECRET", "test");
+  globalThis.fetch = async (input, init) => {
+    const body = await new Request(input, init).json();
+    posted.push(
+      body.batchParts.map((p: { openbspId: string }) => p.openbspId),
+    );
+    return Response.json({ ok: true });
+  };
+  try {
+    await run(posted);
+  } finally {
+    globalThis.fetch = realFetch;
+    Deno.env.delete("LUNA_WHATSAPP_BATCH_URL");
+    Deno.env.delete("LUNA_WEBHOOK_SECRET");
+  }
+}
+
+function threadMessage(i: number, contact: string): FakeRow {
+  const at = new Date(Date.UTC(2026, 0, 1, 0, 0, i * 10)).toISOString();
+  return {
+    ...incomingText({ id: `${contact}-${i}`, text: `m${i}` }),
+    contact_address: contact,
+    external_id: `wamid.${contact}.${i}`,
+    timestamp: at,
+    created_at: at,
+  } as unknown as FakeRow;
+}
+
+Deno.test("sweep still flushes other contacts when one batch fails", async () => {
+  const tables = {
+    messages: [threadMessage(1, "bad"), threadMessage(1, "good")],
+    organizations: [{ id: "org", extra: null }],
+    luna_whatsapp_batches: [
+      batchRow("stale", "bad", {
+        status: "flushing",
+        message_ids: ["bad-1"],
+      }),
+      batchRow("bad-open", "bad", { message_ids: ["bad-1"] }),
+      batchRow("good", "good", { message_ids: ["good-1"] }),
+    ],
+  };
+  await withLunaServer(async (posted) => {
+    const client = fakeClient(tables, { failOnMessageId: "bad-1" });
+    await flushDueLunaWhatsAppBatches(client);
+    assertEquals(posted, [["good-1"]]);
+  });
+});
+
+Deno.test("sweep delivers a large stuck batch once, together with newer messages", async () => {
+  const messages = Array.from({ length: 522 }, (_, i) => threadMessage(i, "c"));
+  const ids = messages.map((m) => m.id);
+  const tables = {
+    messages,
+    organizations: [{ id: "org", extra: null }],
+    luna_whatsapp_batches: [
+      batchRow("stale", "c", {
+        status: "flushing",
+        message_ids: ids.slice(0, 170),
+      }),
+      batchRow("open", "c", { message_ids: ids.slice(170) }),
+    ],
+  };
+  await withLunaServer(async (posted) => {
+    for (let i = 0; i < 3; i++) {
+      await flushDueLunaWhatsAppBatches(fakeClient(tables));
+    }
+    assertEquals(posted, [ids]);
+  });
 });
