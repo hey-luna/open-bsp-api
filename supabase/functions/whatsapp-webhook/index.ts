@@ -23,6 +23,7 @@ import {
   uploadToStorage,
 } from "../_shared/media.ts";
 import { whatsappToMarkdown } from "../_shared/markdown.ts";
+import { includesSentStatus, LookupCache } from "../_shared/webhook-load.ts";
 
 const API_VERSION = "v24.0";
 const VERIFY_TOKEN = Deno.env.get("WHATSAPP_VERIFY_TOKEN");
@@ -32,31 +33,40 @@ const DEFAULT_ACCESS_TOKEN = Deno.env.get("META_SYSTEM_USER_ACCESS_TOKEN") ||
   "";
 
 /**
- * Queries the database for organization addresses and returns a map.
- * Fetches first active address per address value (ordered by created_at desc).
+ * Every webhook needs its organization address, which rarely changes. A
+ * status or token change made elsewhere is picked up within this time.
+ */
+const orgAddressCache = new LookupCache<OrganizationAddressRow>(60_000);
+
+/**
+ * Returns the connected organization address for each address value (the most
+ * recent one if there are several). Unknown addresses are left out.
  */
 async function buildOrgAddressMap(
   client: SupabaseClient<Database>,
   addresses: string[],
 ): Promise<Map<string, OrganizationAddressRow>> {
-  const { data } = await client
-    .from("organizations_addresses")
-    .select()
-    .in("address", addresses)
-    .eq("status", "connected")
-    .eq("service", "whatsapp")
-    .order("created_at", { ascending: false })
-    .throwOnError();
+  const rows = await Promise.all(
+    addresses.map((address) =>
+      orgAddressCache.get(address, async () => {
+        const { data } = await client
+          .from("organizations_addresses")
+          .select()
+          .eq("address", address)
+          .eq("status", "connected")
+          .eq("service", "whatsapp")
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle()
+          .throwOnError();
+        return data;
+      })
+    ),
+  );
 
-  // Build map, keeping only the first (most recent) address per address value
   const map = new Map<string, OrganizationAddressRow>();
-
-  for (const row of data) {
-    // Narrow the discriminated union — SELECT filtered to "whatsapp".
-    //if (row.service !== "whatsapp") continue;
-    if (!map.has(row.address)) {
-      map.set(row.address, row);
-    }
+  for (const row of rows) {
+    if (row) map.set(row.address, row);
   }
 
   return map;
@@ -626,6 +636,7 @@ async function processMessage(request: Request): Promise<Response> {
             .eq("organization_id", address.organization_id)
             .eq("extra->>waba_id", waba_id)
             .throwOnError();
+          orgAddressCache.clear();
         }
       }
 
@@ -686,7 +697,9 @@ async function processMessage(request: Request): Promise<Response> {
 
       if (
         (field === "messages" || field === "smb_message_echoes" ||
-          field === "history") && "contacts" in value
+          field === "history") &&
+        "contacts" in value &&
+        (!("statuses" in value) || includesSentStatus(value.statuses))
       ) {
         // Both incoming and status (sent/delivered/read) payloads carry contacts;
         // status contacts is optional (omitted for failed), hence `?? []`.
