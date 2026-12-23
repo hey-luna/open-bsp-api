@@ -1,6 +1,10 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import * as log from "../_shared/logger.ts";
 import {
+  MEDIA_LIMIT,
+  shouldSkipMediaDownload,
+} from "../_shared/luna-media-limit.ts";
+import {
   type ContactAddressInsert,
   createUnsecureClient,
   type Database,
@@ -214,6 +218,15 @@ async function downloadMediaItem({
 
   const media_id = message.content.file.uri;
   const filename = message.content.file.name;
+
+  if (await shouldSkipMediaDownload(client, message)) {
+    log.info("Skipped saving media over the limit", { media_id });
+    // Without `pending`, the file is not preprocessed either.
+    message.status = {
+      error: `Not saved: more than ${MEDIA_LIMIT} files in a short time`,
+    };
+    return message;
+  }
 
   // Fetch part 1: Get the download url using the media id
   const response = await fetch(

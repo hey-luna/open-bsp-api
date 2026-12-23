@@ -15,6 +15,7 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
+      - run: cd supabase/functions && deno test --allow-env _shared/luna-media-limit_test.ts
       - run: deno fmt --check
       - run: cd supabase/functions && deno lint && deno check .
       - run: cd supabase/functions && deno test --allow-env _shared/luna-whatsapp-batch_test.ts _shared/whatsapp-interactive-buttons_test.ts _shared/whatsapp-interactive-carousel_test.ts _shared/whatsapp-interactive-outgoing_test.ts
