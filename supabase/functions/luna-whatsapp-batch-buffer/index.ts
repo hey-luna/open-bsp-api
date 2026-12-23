@@ -8,7 +8,11 @@ import {
   runAfterResponse,
   shouldEnqueueLunaWhatsAppBatch,
 } from "../_shared/luna-whatsapp-batch.ts";
-import { withholdOverMediaLimit } from "../_shared/luna-media-limit.ts";
+import {
+  checkMediaLimit,
+  MEDIA_LIMIT_SIGNAL_DEBOUNCE_SECONDS,
+  releaseSignal,
+} from "../_shared/luna-media-limit.ts";
 import { createUnsecureClient, type MessageRow } from "../_shared/supabase.ts";
 
 Deno.serve(async (req) => {
@@ -37,13 +41,16 @@ Deno.serve(async (req) => {
   }
 
   const client = createUnsecureClient();
-  if (await withholdOverMediaLimit(client, message)) {
+  const limit = await checkMediaLimit(client, message);
+  if (limit === "withhold") {
     log.info("Withheld media over the Luna limit", { messageId: message.id });
     return new Response("Over media limit", { status: 200 });
   }
 
   // Forwarded: 2s hold for same-burst follow-ups; otherwise flush immediately.
-  const debounceSeconds = lunaWhatsAppBatchDebounceSecondsForMessage(message);
+  const debounceSeconds = limit === "signal"
+    ? MEDIA_LIMIT_SIGNAL_DEBOUNCE_SECONDS
+    : lunaWhatsAppBatchDebounceSecondsForMessage(message);
 
   const { data: batchId, error } = await client.rpc(
     "luna_whatsapp_batch_enqueue_message",
@@ -58,6 +65,7 @@ Deno.serve(async (req) => {
 
   if (error) {
     log.error("Failed to enqueue Luna WhatsApp batch", error);
+    if (limit === "signal") await releaseSignal(client, message);
     return new Response("Enqueue failed", { status: 500 });
   }
 

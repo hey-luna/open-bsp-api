@@ -1,14 +1,17 @@
 import { assertEquals } from "jsr:@std/assert@1";
 import {
+  checkMediaLimit,
   MEDIA_LIMIT,
-  mediaLimitNoticeText,
+  releaseSignal,
   shouldSkipMediaDownload,
-  withholdOverMediaLimit,
 } from "./luna-media-limit.ts";
-import { absorbTimestampSiblingMessages } from "./luna-whatsapp-batch.ts";
+import {
+  absorbTimestampSiblingMessages,
+  buildLunaWhatsAppBatchPayload,
+} from "./luna-whatsapp-batch.ts";
 import type { MessageRow } from "./supabase.ts";
 
-type Client = Parameters<typeof withholdOverMediaLimit>[0];
+type Client = Parameters<typeof checkMediaLimit>[0];
 // deno-lint-ignore no-explicit-any
 type Row = Record<string, any>;
 
@@ -20,12 +23,17 @@ function fakeClient(tables: Record<string, Row[]>, failReads = false) {
     column.split("->>").reduce<unknown>((v, key) => (v as Row)?.[key], row);
   return {
     from(table: string) {
-      const rows = tables[table];
+      const rows = tables[table] ??= [];
       const filters: ((row: Row) => boolean)[] = [];
       let max = Infinity;
       const order: { column: string; ascending: boolean }[] = [];
+      let remove = false;
       const run = () => {
         if (failReads) throw new Error("read failed");
+        if (remove) {
+          tables[table] = rows.filter((row) => !filters.every((f) => f(row)));
+          return { data: null, error: null };
+        }
         const data = rows.filter((row) => filters.every((f) => f(row)));
         data.sort((a, b) => {
           for (const { column, ascending } of order) {
@@ -47,6 +55,7 @@ function fakeClient(tables: Record<string, Row[]>, failReads = false) {
         in: (c: string, v: unknown[]) => add((r) => v.includes(value(r, c))),
         or: () => query,
         gt: (c: string, v: string) => add((r) => time(r[c]) > time(v)),
+        lt: (c: string, v: string) => add((r) => time(r[c]) < time(v)),
         gte: (c: string, v: string) => add((r) => time(r[c]) >= time(v)),
         lte: (c: string, v: string) => add((r) => time(r[c]) <= time(v)),
         order: (column: string, { ascending }: { ascending: boolean }) => {
@@ -58,6 +67,10 @@ function fakeClient(tables: Record<string, Row[]>, failReads = false) {
           return query;
         },
         throwOnError: () => query,
+        delete: () => {
+          remove = true;
+          return query;
+        },
         insert: (row: Row) => {
           if (rows.some((r) => r.id === row.id)) {
             return Promise.resolve({ error: { code: "23505" } });
@@ -96,47 +109,155 @@ function incoming(kind: string, atSec: number, over: Row = {}): MessageRow {
   } as unknown as MessageRow;
 }
 
-const outgoing = (rows: Row[]) =>
-  rows.filter((row) => row.direction === "outgoing");
-
-async function withheld(client: Client, messages: MessageRow[]) {
+/** Runs the check for all messages at the same time, as in a real burst. */
+async function check(client: Client, messages: MessageRow[]) {
   const results = await Promise.all(
-    messages.map((message) => withholdOverMediaLimit(client, message)),
+    messages.map((message) => checkMediaLimit(client, message)),
   );
-  return results.filter(Boolean).length;
+  const count = (result: string) => results.filter((r) => r === result).length;
+  return {
+    pass: count("pass"),
+    withhold: count("withhold"),
+    signal: count("signal"),
+  };
 }
 
-Deno.test("files up to the limit reach Luna without a notice", async () => {
-  const files = Array.from(
-    { length: MEDIA_LIMIT },
-    (_, i) => incoming("image", i),
-  );
-  const messages = [...files] as Row[];
-  assertEquals(await withheld(fakeClient({ messages }), files), 0);
-  assertEquals(outgoing(messages).length, 0);
+const images = (count: number, atSec = 0) =>
+  Array.from({ length: count }, (_, i) => incoming("image", atSec + i));
+
+Deno.test("files up to the limit reach Luna without a signal", async () => {
+  const files = images(MEDIA_LIMIT);
+  assertEquals(await check(fakeClient({ messages: [...files] }), files), {
+    pass: MEDIA_LIMIT,
+    withhold: 0,
+    signal: 0,
+  });
 });
 
-Deno.test("files over the limit are withheld with one notice", async () => {
+Deno.test("files over the limit give Luna one signal", async () => {
   const files = Array.from(
     { length: 200 },
     (_, i) => incoming(i % 5 ? "image" : "video", i),
   );
   const messages = [...files] as Row[];
-  // Handled at the same time, as in a real burst.
-  assertEquals(
-    await withheld(fakeClient({ messages }), files),
-    200 - MEDIA_LIMIT,
-  );
-  assertEquals(outgoing(messages).length, 1);
+  assertEquals(await check(fakeClient({ messages }), files), {
+    pass: MEDIA_LIMIT,
+    withhold: 200 - MEDIA_LIMIT - 1,
+    signal: 1,
+  });
+  // Nothing is sent to the user from here.
+  assertEquals(messages.length, files.length);
 });
 
 Deno.test("exactly the limit passes when files share one second", async () => {
   const files = Array.from({ length: 40 }, () => incoming("image", 0));
-  const messages = [...files] as Row[];
-  assertEquals(
-    await withheld(fakeClient({ messages }), files),
-    40 - MEDIA_LIMIT,
+  assertEquals(await check(fakeClient({ messages: [...files] }), files), {
+    pass: MEDIA_LIMIT,
+    withhold: 40 - MEDIA_LIMIT - 1,
+    signal: 1,
+  });
+});
+
+Deno.test("files that arrive late do not take used places", async () => {
+  // 60 files sent in a minute, arriving in the opposite order.
+  const files = Array.from({ length: 60 }, (_, i) =>
+    incoming("image", i, {
+      created_at: new Date(START + (200 - i) * 1000).toISOString(),
+    }));
+  const messages: Row[] = [];
+  const client = fakeClient({ messages });
+  const results: string[] = [];
+  for (const file of files.toReversed()) {
+    messages.push(file);
+    results.push(await checkMediaLimit(client, file));
+  }
+  assertEquals(results.indexOf("signal"), MEDIA_LIMIT);
+  assertEquals(results.lastIndexOf("pass"), MEDIA_LIMIT - 1);
+});
+
+Deno.test("a flood over many slots signals once, a later burst again", async () => {
+  // One file every 10 seconds for an hour, handled in order.
+  const flood = Array.from(
+    { length: 360 },
+    (_, i) => incoming("image", i * 10),
   );
+  // Sent again as soon as the limit is free.
+  const again = images(30, 3600 + 11 * 60);
+  const messages = [...flood, ...again] as Row[];
+  const client = fakeClient({ messages });
+  const total = { pass: 0, withhold: 0, signal: 0 };
+  for (const file of flood) {
+    total[await checkMediaLimit(client, file)]++;
+  }
+  assertEquals(total.signal, 1);
+  assertEquals(total.pass, MEDIA_LIMIT);
+  assertEquals(await check(client, again), {
+    pass: MEDIA_LIMIT,
+    withhold: 9,
+    signal: 1,
+  });
+});
+
+Deno.test("another file signals when the first could not", async () => {
+  const files = images(MEDIA_LIMIT + 2);
+  const client = fakeClient({ messages: [...files] });
+  const [first, second] = files.slice(MEDIA_LIMIT);
+  assertEquals(await checkMediaLimit(client, first), "signal");
+  assertEquals(await checkMediaLimit(client, second), "withhold");
+  await releaseSignal(client, first);
+  assertEquals(await checkMediaLimit(client, second), "signal");
+});
+
+Deno.test("Luna reads the signal as text, and later one history note", async () => {
+  const now = Date.now();
+  const at = (secondsAgo: number) => {
+    const timestamp = new Date(now - secondsAgo * 1000).toISOString();
+    return {
+      timestamp,
+      created_at: timestamp,
+      external_id: `wamid.${secondsAgo}`,
+    };
+  };
+  const files = Array.from(
+    { length: 60 },
+    (_, i) => incoming("image", 0, at(100 - i)),
+  );
+  const text = incoming("text", 0, at(1));
+  const client = fakeClient({ messages: [...files, text] });
+  let signal: MessageRow | undefined;
+  for (const file of files) {
+    if (await checkMediaLimit(client, file) === "signal") signal = file;
+  }
+
+  const payload = (ids: string[]) =>
+    buildLunaWhatsAppBatchPayload(
+      client,
+      {
+        batch: {
+          id: "batch",
+          organization_id: "org",
+          contact_address: "contact",
+          service: "whatsapp",
+          message_ids: ids,
+        },
+        organization: { extra: null },
+      } as unknown as Parameters<typeof buildLunaWhatsAppBatchPayload>[1],
+    );
+
+  const first = await payload([signal!.id]);
+  assertEquals(first.batchParts.length, 1);
+  assertEquals(first.batchParts[0].kind, "text");
+  assertEquals(first.batchParts[0].text?.includes("at least 40 so far"), true);
+
+  const later = await payload([text.id]);
+  assertEquals(later.batchParts.map((part) => part.text), ["hello"]);
+  const kinds = later.recentMessages.map((message) => message.kind);
+  assertEquals(kinds.filter((kind) => kind === "image").length, MEDIA_LIMIT);
+  const notes = later.recentMessages.filter((message) =>
+    message.text?.startsWith("[System note")
+  );
+  assertEquals(notes.length, 1);
+  assertEquals(notes[0].text?.includes("at least 40 photos"), true);
 });
 
 Deno.test("files are not saved once earlier ones fill the limit", async () => {
@@ -155,8 +276,6 @@ Deno.test("files are not saved once earlier ones fill the limit", async () => {
     await skip(incoming("image", 60, { direction: "outgoing" })),
     false,
   );
-  // Same second as the last stored file: it may still be within the limit.
-  assertEquals(await skip(incoming("image", MEDIA_LIMIT - 1)), false);
   assertEquals(
     await shouldSkipMediaDownload(
       fakeClient({ messages: [] }, true),
@@ -170,7 +289,7 @@ Deno.test("texts and voice notes always reach Luna", async () => {
   const files = Array.from({ length: 50 }, (_, i) => incoming("image", i));
   const talk = [incoming("text", 60), incoming("audio", 61)];
   const messages = [...files, ...talk] as Row[];
-  assertEquals(await withheld(fakeClient({ messages }), talk), 0);
+  assertEquals((await check(fakeClient({ messages }), talk)).pass, 2);
 });
 
 Deno.test("limit is per contact and frees up after the window", async () => {
@@ -178,31 +297,18 @@ Deno.test("limit is per contact and frees up after the window", async () => {
   const later = incoming("image", 11 * 60);
   const other = incoming("image", 60, { contact_address: "someone else" });
   const messages = [...files, later, other] as Row[];
-  assertEquals(await withheld(fakeClient({ messages }), [later, other]), 0);
-});
-
-Deno.test("notice uses the language of the last text", async () => {
-  const files = Array.from(
-    { length: MEDIA_LIMIT + 1 },
-    (_, i) => incoming("image", i),
+  assertEquals(
+    (await check(fakeClient({ messages }), [later, other])).pass,
+    2,
   );
-  for (
-    const [text, hebrew] of [["more photos", false], ["עוד", true]] as const
-  ) {
-    const last = incoming("text", -5);
-    (last.content as { text: string }).text = text;
-    const messages = [last, ...files] as Row[];
-    await withheld(fakeClient({ messages }), files);
-    assertEquals(
-      outgoing(messages)[0].content.text,
-      mediaLimitNoticeText(hebrew),
-    );
-  }
 });
 
 Deno.test("files reach Luna when the limit cannot be checked", async () => {
   const file = incoming("image", 0);
-  assertEquals(await withheld(fakeClient({ messages: [] }, true), [file]), 0);
+  assertEquals(
+    await checkMediaLimit(fakeClient({ messages: [] }, true), file),
+    "pass",
+  );
 });
 
 Deno.test("withheld files are not pulled in by a text of the same second", async () => {

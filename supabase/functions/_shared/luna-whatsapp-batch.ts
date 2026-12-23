@@ -2,7 +2,14 @@ import { encodeBase64 } from "jsr:@std/encoding/base64";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import ky from "ky";
 import * as log from "./logger.ts";
-import { hasPassedMediaLimit, isLimitedMedia } from "./luna-media-limit.ts";
+import {
+  findSignalMessageIds,
+  hasPassedMediaLimit,
+  ignoredMediaHistoryText,
+  isLimitedMedia,
+  mediaLimitSignalText,
+  overMediaLimitBursts,
+} from "./luna-media-limit.ts";
 import { downloadFromStorage } from "./media.ts";
 import type {
   ButtonsMessageData,
@@ -1338,14 +1345,42 @@ export async function buildLunaWhatsAppBatchPayload(
   // can resolve image/audio/doc quotes under batch_only. Phase 1 leaves
   // recentMessages without signed URLs / media refs.
   const includeMediaInRecent = policy.includeMedia === "all_in_window";
+  // Files over the media limit never reached Luna. One note per burst takes
+  // their place, so Luna knows about them without a line for each file. Files
+  // in this batch, or quoted by the user, stay as they are.
+  const ignoredNotes = new Map<string, string | null>();
+  const overLimitBursts = overMediaLimitBursts(orderedRecentRows);
+  for (const burst of overLimitBursts) {
+    const ignored = burst.filter((row) =>
+      !batchMessageIds.includes(row.id) &&
+      !(row.external_id && repliedToIds.has(row.external_id))
+    );
+    ignored.forEach((row, index) =>
+      ignoredNotes.set(
+        row.id,
+        index === 0 ? ignoredMediaHistoryText(ignored.length) : null,
+      )
+    );
+  }
   const recent = (await Promise.all(
-    orderedRecentRows.map((message) =>
-      messageToLunaRecent(client, message, {
+    orderedRecentRows.map((message) => {
+      const note = ignoredNotes.get(message.id);
+      if (note === null) return null;
+      if (note !== undefined) {
+        return {
+          openbspId: message.id,
+          direction: "incoming" as const,
+          timestamp: message.timestamp,
+          kind: "text" as const,
+          text: note,
+        };
+      }
+      return messageToLunaRecent(client, message, {
         includeMedia: includeMediaInRecent ||
           Boolean(message.external_id && repliedToIds.has(message.external_id)),
         openbspIdByExternalId,
-      })
-    ),
+      });
+    }),
   )).filter((row): row is LunaRecentMessage => row !== null);
 
   // Prefer Meta time, then created_at, then enqueue order in message_ids —
@@ -1355,8 +1390,21 @@ export async function buildLunaWhatsAppBatchPayload(
     batchMessageIds,
   );
 
+  const signalIds = await findSignalMessageIds(client, orderedBatchMessages);
   const batchParts: LunaBatchPart[] = [];
   for (const message of orderedBatchMessages) {
+    if (signalIds.has(message.id) && message.external_id) {
+      const burst = overLimitBursts.find((rows) =>
+        rows.some((row) => row.id === message.id)
+      );
+      batchParts.push({
+        id: message.external_id,
+        openbspId: message.id,
+        kind: "text",
+        text: mediaLimitSignalText(burst?.length ?? 1),
+      });
+      continue;
+    }
     const part = await messageToBatchPart(
       client,
       message,
