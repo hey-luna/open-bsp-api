@@ -41,3 +41,4 @@ jobs:
           )
           exit "$fail"
       - run: cd plugin && deno lint && deno check .
+      - run: cd supabase/functions && deno test --allow-env _shared/luna-batch-health_test.ts
