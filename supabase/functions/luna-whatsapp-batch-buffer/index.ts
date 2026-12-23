@@ -8,6 +8,7 @@ import {
   runAfterResponse,
   shouldEnqueueLunaWhatsAppBatch,
 } from "../_shared/luna-whatsapp-batch.ts";
+import { withholdOverMediaLimit } from "../_shared/luna-media-limit.ts";
 import { createUnsecureClient, type MessageRow } from "../_shared/supabase.ts";
 
 Deno.serve(async (req) => {
@@ -36,6 +37,11 @@ Deno.serve(async (req) => {
   }
 
   const client = createUnsecureClient();
+  if (await withholdOverMediaLimit(client, message)) {
+    log.info("Withheld media over the Luna limit", { messageId: message.id });
+    return new Response("Over media limit", { status: 200 });
+  }
+
   // Forwarded: 2s hold for same-burst follow-ups; otherwise flush immediately.
   const debounceSeconds = lunaWhatsAppBatchDebounceSecondsForMessage(message);
 

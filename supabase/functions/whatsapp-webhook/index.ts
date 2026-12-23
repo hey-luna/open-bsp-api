@@ -23,6 +23,10 @@ import {
   uploadToStorage,
 } from "../_shared/media.ts";
 import { whatsappToMarkdown } from "../_shared/markdown.ts";
+import {
+  MEDIA_LIMIT,
+  shouldSkipMediaDownload,
+} from "../_shared/luna-media-limit.ts";
 
 const API_VERSION = "v24.0";
 const VERIFY_TOKEN = Deno.env.get("WHATSAPP_VERIFY_TOKEN");
@@ -214,6 +218,15 @@ async function downloadMediaItem({
 
   const media_id = message.content.file.uri;
   const filename = message.content.file.name;
+
+  if (await shouldSkipMediaDownload(client, message)) {
+    log.info("Skipped saving media over the limit", { media_id });
+    // Without `pending`, the file is not preprocessed either.
+    message.status = {
+      error: `Not saved: more than ${MEDIA_LIMIT} files in a short time`,
+    };
+    return message;
+  }
 
   // Fetch part 1: Get the download url using the media id
   const response = await fetch(

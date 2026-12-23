@@ -2,6 +2,7 @@ import { encodeBase64 } from "jsr:@std/encoding/base64";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import ky from "ky";
 import * as log from "./logger.ts";
+import { hasPassedMediaLimit, isLimitedMedia } from "./luna-media-limit.ts";
 import { downloadFromStorage } from "./media.ts";
 import type {
   ButtonsMessageData,
@@ -1647,8 +1648,16 @@ export async function absorbTimestampSiblingMessages(
       created_at: row.created_at ?? null,
     });
   }
+  // Files that are in no batch yet may be over the media limit. If so, leave
+  // them out here too: the buffer function decides about each of them.
+  const isUnbatchedMedia = (row: { id: string; content: unknown }) =>
+    !claimed.message_ids.includes(row.id) && !openBatchMessageIds.has(row.id) &&
+    isLimitedMedia(row.content as MessageRow["content"]);
+  const skipUnbatchedMedia = (candidates ?? []).some(isUnbatchedMedia) &&
+    await hasPassedMediaLimit(client, { ...thread, timestamp: maxTs });
   for (const row of candidates ?? []) {
     if (!shouldEnqueueLunaWhatsAppBatch(row as MessageRow)) continue;
+    if (skipUnbatchedMedia && isUnbatchedMedia(row)) continue;
     eligibleCandidates.push({
       id: row.id,
       created_at: row.created_at ?? null,
