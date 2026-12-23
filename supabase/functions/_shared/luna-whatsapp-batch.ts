@@ -191,6 +191,18 @@ export const SIBLING_CREATED_WITHIN_MS = 30_000;
 export const RECENTLY_SENT_LOOKBACK_MS = 60_000;
 const MAX_FLUSH_ATTEMPTS = 5;
 const STALE_FLUSHING_MS = 5 * 60 * 1000;
+/**
+ * Max ids per `.in()` filter. PostgREST filters travel in the URL, and a few
+ * hundred uuids make it too long for the request to be sent at all.
+ */
+export const ID_FILTER_CHUNK_SIZE = 100;
+/**
+ * Max messages and inlined media bytes per Luna POST. Media is held in memory
+ * as base64, so an unbounded batch kills the edge worker mid-flush. The rest
+ * goes back to the contact's open batch for the next sweep.
+ */
+export const MAX_FLUSH_MESSAGES = 30;
+export const MAX_FLUSH_MEDIA_BYTES = 15 * 1024 * 1024;
 const SUPPORTED_FILE_KINDS = new Set(["audio", "image", "document", "video"]);
 
 /** Cap inlined Luna media so one file cannot melt flush / Luna JSON parse. */
@@ -232,6 +244,53 @@ function messageLikelyDeliveredToLuna(
   }
   const record = status as Record<string, unknown>;
   return record.read != null || record.typing != null;
+}
+
+/** Runs an `.in()` query in URL-safe chunks. Row order is not preserved. */
+export async function selectInChunks<T>(
+  ids: string[],
+  selectChunk: (chunk: string[]) => PromiseLike<{ data: T[] | null }>,
+  chunkSize = ID_FILTER_CHUNK_SIZE,
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (let i = 0; i < ids.length; i += chunkSize) {
+    const { data } = await selectChunk(ids.slice(i, i + chunkSize));
+    rows.push(...(data ?? []));
+  }
+  return rows;
+}
+
+/**
+ * Splits ordered message ids into what fits in one Luna POST and the rest.
+ * Always sends at least one message, so a batch cannot stall on its first id.
+ */
+export function splitMessageIdsForFlush(
+  messageIds: string[],
+  mediaBytesById: Map<string, number>,
+  maxMessages = MAX_FLUSH_MESSAGES,
+  maxMediaBytes = MAX_FLUSH_MEDIA_BYTES,
+): { head: string[]; rest: string[] } {
+  let bytes = 0;
+  let count = 0;
+  for (const id of messageIds) {
+    bytes += mediaBytesById.get(id) ?? 0;
+    if (count > 0 && (count >= maxMessages || bytes > maxMediaBytes)) break;
+    count++;
+  }
+  return { head: messageIds.slice(0, count), rest: messageIds.slice(count) };
+}
+
+/** Bytes this message adds to a Luna POST (0 when it is sent as text). */
+export function inlinedMediaBytes(content: MessageRow["content"]): number {
+  const file = content as {
+    type?: string;
+    kind?: string;
+    file?: { size?: number };
+  };
+  if (file?.type !== "file" || !file.kind) return 0;
+  if (!shouldInlineLunaMediaBytes(file.kind)) return 0;
+  const size = file.file?.size ?? 0;
+  return exceedsLunaMediaByteCap(size) ? 0 : size;
 }
 
 async function findOpenBatchForContact(
@@ -340,14 +399,15 @@ async function sortMessageIdsByTimestamp(
 ): Promise<string[]> {
   if (messageIds.length <= 1) return messageIds;
 
-  const { data: messages } = await client
-    .from("messages")
-    .select("id, timestamp, webhook_index, created_at")
-    .in("id", messageIds)
-    .throwOnError();
+  const messages = await selectInChunks(messageIds, (chunk) =>
+    client
+      .from("messages")
+      .select("id, timestamp, webhook_index, created_at")
+      .in("id", chunk)
+      .throwOnError());
 
   const byId = new Map(
-    (messages ?? []).map((
+    messages.map((
       row: {
         id: string;
         timestamp: string;
@@ -378,11 +438,12 @@ async function undeliveredMessageIdsFromBatch(
   if (batch.luna_response != null) return [];
   if (batch.message_ids.length === 0) return [];
 
-  const { data: messages } = await client
-    .from("messages")
-    .select("id, status, timestamp, webhook_index, created_at")
-    .in("id", batch.message_ids)
-    .throwOnError();
+  const messages = await selectInChunks(batch.message_ids, (chunk) =>
+    client
+      .from("messages")
+      .select("id, status, timestamp, webhook_index, created_at")
+      .in("id", chunk)
+      .throwOnError());
 
   type StatusRow = {
     id: string;
@@ -391,7 +452,7 @@ async function undeliveredMessageIdsFromBatch(
     webhook_index?: number | null;
     created_at?: string | null;
   };
-  const rows = (messages ?? []) as StatusRow[];
+  const rows = messages as StatusRow[];
   const found = new Set(rows.map((row) => row.id));
   const undelivered = sortMessageRowsForLunaOrder(
     rows.filter((row) => !messageLikelyDeliveredToLuna(row.status)),
@@ -464,6 +525,54 @@ async function mergeFlushingIntoOpenBatch(
 }
 
 /**
+ * Puts message ids back into the contact's open batch, creating it if needed.
+ * New messages are appended to the open batch concurrently, so the update only
+ * applies to the version that was read, and retries otherwise.
+ */
+async function requeueMessageIds(
+  client: SupabaseClient<Database>,
+  batch: LunaWhatsAppBatchRow,
+  messageIds: string[],
+): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const now = new Date().toISOString();
+    const openBatch = await findOpenBatchForContact(client, batch);
+
+    if (!openBatch) {
+      const { error } = await client.from("luna_whatsapp_batches").insert({
+        organization_id: batch.organization_id,
+        contact_address: batch.contact_address,
+        service: batch.service,
+        message_ids: messageIds,
+        flush_at: now,
+      });
+      if (!error) return;
+      // Another open batch appeared for this contact: merge into it instead.
+      if (error.code === "23505") continue;
+      throw error;
+    }
+
+    const { data: updated } = await client
+      .from("luna_whatsapp_batches")
+      .update({
+        message_ids: await sortMessageIdsByTimestamp(client, [
+          ...new Set([...messageIds, ...openBatch.message_ids]),
+        ]),
+        flush_at: now,
+      })
+      .eq("id", openBatch.id)
+      .eq("status", "open")
+      .eq("updated_at", openBatch.updated_at)
+      .select("id")
+      .maybeSingle()
+      .throwOnError();
+    if (updated) return;
+  }
+
+  throw new Error("Could not requeue Luna WhatsApp batch overflow");
+}
+
+/**
  * After a failed flush (or stale reclaim with no sibling open), return the
  * batch to `open` — or merge into an existing open batch if one appeared
  * while we were flushing (unique index on one open per contact).
@@ -533,30 +642,21 @@ async function reclaimStaleFlushingBatches(
     .limit(limit);
 
   for (const batch of stale ?? []) {
-    const openBatch = await findOpenBatchForContact(client, batch);
-    if (openBatch) {
-      await mergeFlushingIntoOpenBatch(client, batch, openBatch);
-      continue;
+    // One bad batch must not stop the sweep for every other contact.
+    try {
+      await releaseFlushingBatchToOpenOrMerge(client, batch, {
+        // The worker died mid-flush: count it, so a batch that keeps killing
+        // workers ends up `failed` instead of looping forever.
+        attempt_count: batch.attempt_count + 1,
+        error_message: "Flush did not finish",
+        flush_at: batch.flush_at,
+      });
+    } catch (error) {
+      log.error("Failed to reclaim stale flushing Luna WhatsApp batch", {
+        batchId: batch.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
-
-    const { error } = await client
-      .from("luna_whatsapp_batches")
-      .update({ status: "open" })
-      .eq("id", batch.id)
-      .eq("status", "flushing");
-
-    if (!error) continue;
-
-    const racedOpen = await findOpenBatchForContact(client, batch);
-    if (racedOpen) {
-      await mergeFlushingIntoOpenBatch(client, batch, racedOpen);
-      continue;
-    }
-
-    log.error("Failed to reclaim stale flushing Luna WhatsApp batch", {
-      batchId: batch.id,
-      error: error.message,
-    });
   }
 }
 
@@ -1242,18 +1342,17 @@ export async function buildLunaWhatsAppBatchPayload(
   // Union: messages in the last N hours OR among the last K for this thread.
   // Hours covers dense recent chat; maxMessages covers delayed replies.
   const [
-    { data: batchMessages },
+    batchMessages,
     { data: recentByHours },
     { data: recentByCount },
   ] = await Promise.all([
-    client
-      .from("messages")
-      .select()
-      .in("id", batchMessageIds)
-      .order("timestamp", { ascending: true })
-      .order("webhook_index", { ascending: true })
-      .order("created_at", { ascending: true })
-      .throwOnError(),
+    // Sorted below, together with the enqueue order.
+    selectInChunks(batchMessageIds, (chunk) =>
+      client
+        .from("messages")
+        .select()
+        .in("id", chunk)
+        .throwOnError()),
     client
       .from("messages")
       .select()
@@ -1293,7 +1392,7 @@ export async function buildLunaWhatsAppBatchPayload(
     ),
   );
   const repliedToIds = collectReplyToIds([
-    ...(batchMessages ?? []),
+    ...batchMessages,
     ...recentRows,
   ]);
   const lookupAttempted = new Set<string>();
@@ -1305,16 +1404,15 @@ export async function buildLunaWhatsAppBatchPayload(
     if (missingReplyToIds.length === 0) break;
     for (const id of missingReplyToIds) lookupAttempted.add(id);
 
-    const { data: replyTargets } = await client
-      .from("messages")
-      .select()
-      .eq("organization_id", threadFilter.organization_id)
-      .eq("contact_address", threadFilter.contact_address)
-      .eq("service", threadFilter.service)
-      .in("external_id", missingReplyToIds)
-      .throwOnError();
-
-    const fetched = replyTargets ?? [];
+    const fetched = await selectInChunks(missingReplyToIds, (chunk) =>
+      client
+        .from("messages")
+        .select()
+        .eq("organization_id", threadFilter.organization_id)
+        .eq("contact_address", threadFilter.contact_address)
+        .eq("service", threadFilter.service)
+        .in("external_id", chunk)
+        .throwOnError());
     if (fetched.length === 0) break;
 
     for (const row of fetched) {
@@ -1329,7 +1427,7 @@ export async function buildLunaWhatsAppBatchPayload(
   // WAMID → OpenBSP id for replyToOpenbspId on batchParts / recentMessages.
   // Includes batch rows and any reply targets we pulled into recentRows.
   const openbspIdByExternalId = openbspIdByExternalIdFromRows([
-    ...(batchMessages ?? []),
+    ...batchMessages,
     ...orderedRecentRows,
   ]);
 
@@ -1350,7 +1448,7 @@ export async function buildLunaWhatsAppBatchPayload(
   // Prefer Meta time, then created_at, then enqueue order in message_ids —
   // never rely on UUID lexicographic order when Meta seconds collide.
   const orderedBatchMessages = sortMessageRowsForLunaOrder(
-    batchMessages ?? [],
+    batchMessages,
     batchMessageIds,
   );
 
@@ -1520,6 +1618,14 @@ export type SiblingOpenBatchUpdate =
   | { type: "cancel"; id: string }
   | { type: "trim"; id: string; message_ids: string[] };
 
+/** True for batches closed as `sent` without a POST to Luna. */
+export function isSkippedLunaResponse(
+  response: LunaWhatsAppBatchRow["luna_response"],
+): boolean {
+  return typeof response === "object" && response !== null &&
+    !Array.isArray(response) && response.skipped === true;
+}
+
 /** Decide how to clear absorbed ids from other open batches. */
 export function planSiblingOpenBatchUpdates(
   otherOpen: Array<{ id: string; message_ids: string[] }>,
@@ -1552,7 +1658,10 @@ export function planSiblingOpenBatchUpdates(
 export async function absorbTimestampSiblingMessages(
   client: SupabaseClient<Database>,
   claimed: LunaWhatsAppBatchRow,
-): Promise<LunaWhatsAppBatchRow | "empty"> {
+): Promise<
+  | { batch: LunaWhatsAppBatchRow; mediaBytesById: Map<string, number> }
+  | "empty"
+> {
   const thread = {
     organization_id: claimed.organization_id,
     contact_address: claimed.contact_address,
@@ -1561,18 +1670,19 @@ export async function absorbTimestampSiblingMessages(
   const lookbackIso = new Date(Date.now() - RECENTLY_SENT_LOOKBACK_MS)
     .toISOString();
 
-  const [{ data: batchMessages }, { data: contactBatches }] = await Promise.all(
+  const [batchMessages, { data: contactBatches }] = await Promise.all(
     [
-      client
-        .from("messages")
-        .select(
-          "id, timestamp, webhook_index, created_at, direction, service, contact_address, content",
-        )
-        .in("id", claimed.message_ids)
-        .throwOnError(),
+      selectInChunks(claimed.message_ids, (chunk) =>
+        client
+          .from("messages")
+          .select(
+            "id, timestamp, webhook_index, created_at, direction, service, contact_address, content",
+          )
+          .in("id", chunk)
+          .throwOnError()),
       client
         .from("luna_whatsapp_batches")
-        .select("id, status, message_ids")
+        .select("id, status, message_ids, luna_response")
         .eq("organization_id", thread.organization_id)
         .eq("contact_address", thread.contact_address)
         .eq("service", thread.service)
@@ -1584,7 +1694,7 @@ export async function absorbTimestampSiblingMessages(
     ],
   );
 
-  if (!batchMessages?.length) return "empty";
+  if (!batchMessages.length) return "empty";
 
   const alreadySentIds = new Set<string>();
   const busyIds = new Set<string>();
@@ -1596,6 +1706,11 @@ export async function absorbTimestampSiblingMessages(
     if (row.status === "open") {
       otherOpen.push({ id: row.id, message_ids: ids });
       for (const id of ids) openBatchMessageIds.add(id);
+      continue;
+    }
+    // Closed without posting to Luna (e.g. merged into the open batch): its
+    // messages still need sending, so they must not count as delivered.
+    if (row.status === "sent" && isSkippedLunaResponse(row.luna_response)) {
       continue;
     }
     for (const id of ids) {
@@ -1743,7 +1858,14 @@ export async function absorbTimestampSiblingMessages(
     });
   }
 
-  return { ...claimed, message_ids: messageIds };
+  const mediaBytesById = new Map(
+    [...batchMessages, ...(candidates ?? [])].map((row) => [
+      row.id,
+      inlinedMediaBytes(row.content),
+    ]),
+  );
+
+  return { batch: { ...claimed, message_ids: messageIds }, mediaBytesById };
 }
 
 export async function flushLunaWhatsAppBatch(
@@ -1765,31 +1887,54 @@ export async function flushLunaWhatsAppBatch(
     return "skipped";
   }
 
-  const absorbed = await absorbTimestampSiblingMessages(client, claimed);
-  if (absorbed === "empty") {
-    await client
-      .from("luna_whatsapp_batches")
-      .update({
-        status: "sent",
-        luna_response: {
-          skipped: true,
-          reason: "messages_already_sent_in_sibling_batch",
-        },
-        error_message: null,
-      })
-      .eq("id", batchId)
-      .throwOnError();
-    return "flushed";
-  }
-
-  const { data: organization } = await client
-    .from("organizations")
-    .select()
-    .eq("id", absorbed.organization_id)
-    .single()
-    .throwOnError();
-
   try {
+    const absorbResult = await absorbTimestampSiblingMessages(client, claimed);
+    if (absorbResult === "empty") {
+      await client
+        .from("luna_whatsapp_batches")
+        .update({
+          status: "sent",
+          luna_response: {
+            skipped: true,
+            reason: "messages_already_sent_in_sibling_batch",
+          },
+          error_message: null,
+        })
+        .eq("id", batchId)
+        .throwOnError();
+      return "flushed";
+    }
+
+    let absorbed = absorbResult.batch;
+    const { head, rest } = splitMessageIdsForFlush(
+      absorbed.message_ids,
+      absorbResult.mediaBytesById,
+    );
+    if (rest.length > 0) {
+      // Requeue before trimming: if the worker dies in between, the ids are in
+      // both batches (deduped on reclaim) rather than in neither.
+      await requeueMessageIds(client, claimed, rest);
+      await client
+        .from("luna_whatsapp_batches")
+        .update({ message_ids: head })
+        .eq("id", batchId)
+        .throwOnError();
+      absorbed = { ...absorbed, message_ids: head };
+      claimed.message_ids = head;
+      log.info("Split oversized Luna WhatsApp batch", {
+        batchId,
+        sending: head.length,
+        requeued: rest.length,
+      });
+    }
+
+    const { data: organization } = await client
+      .from("organizations")
+      .select()
+      .eq("id", absorbed.organization_id)
+      .single()
+      .throwOnError();
+
     const payload = await buildLunaWhatsAppBatchPayload(client, {
       batch: absorbed,
       organization,
@@ -1930,8 +2075,15 @@ export async function flushDueLunaWhatsAppBatches(
 
   let flushed = 0;
   for (const row of due ?? []) {
-    const result = await flushLunaWhatsAppBatch(client, row.id);
-    if (result === "flushed") flushed += 1;
+    try {
+      const result = await flushLunaWhatsAppBatch(client, row.id);
+      if (result === "flushed") flushed += 1;
+    } catch (error) {
+      log.error("Luna WhatsApp batch flush sweep skipped a batch", {
+        batchId: row.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   return flushed;
 }
