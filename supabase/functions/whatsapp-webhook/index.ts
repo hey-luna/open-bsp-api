@@ -17,6 +17,8 @@ import {
   type WebhookIncomingMessage,
   type WhatsAppOrganizationAddressExtra,
 } from "../_shared/supabase.ts";
+import { isStatusOnly, withRetries } from "../_shared/webhook-ack.ts";
+import { runAfterResponse } from "../_shared/luna-whatsapp-batch.ts";
 import {
   fetchMedia,
   MAX_STORAGE_UPLOAD_SIZE,
@@ -537,13 +539,25 @@ async function processMessage(request: Request): Promise<Response> {
     return new Response();
   }
 
-  const client = createUnsecureClient();
-
   const payload = JSON.parse(body) as MetaWebhookPayload;
 
   if (payload.object !== "whatsapp_business_account") {
     return new Response("Unexpected object", { status: 400 });
   }
+
+  // Messages are saved before the answer, so Meta sends them again if that
+  // fails. Statuses are answered first.
+  if (isStatusOnly(payload)) {
+    runAfterResponse(withRetries(() => savePayload(payload)));
+  } else {
+    await savePayload(payload);
+  }
+
+  return new Response();
+}
+
+async function savePayload(payload: MetaWebhookPayload): Promise<void> {
+  const client = createUnsecureClient();
 
   // Collect all unique organization addresses and build lookup map
   const uniqueOrgAddresses = collectOrgAddresses(payload);
@@ -1307,6 +1321,4 @@ async function processMessage(request: Request): Promise<Response> {
       .eq("external_id", original_message_id)
       .throwOnError();
   }
-
-  return new Response();
 }

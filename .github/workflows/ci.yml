@@ -40,5 +40,6 @@ jobs:
               ../config.toml | sort -u
           )
           exit "$fail"
+      - run: cd supabase/functions && deno test --allow-env _shared/webhook-ack_test.ts
       - run: cd plugin && deno lint && deno check .
       - run: cd supabase/functions && deno test --allow-env _shared/luna-batch-health_test.ts
